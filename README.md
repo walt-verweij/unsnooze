@@ -9,7 +9,9 @@
 [![node](https://img.shields.io/badge/node-%E2%89%A5%2020-3fb950)](package.json)
 [![license](https://img.shields.io/badge/license-MIT-8b949e)](LICENSE)
 
-**[unsnooze.combustortech.in](https://unsnooze.combustortech.in)** — docs · changelog · feedback
+**Automatically resume every limit-stopped AI coding session when its usage limit resets.**
+
+[Website](https://unsnooze.dev) · [Documentation](https://unsnooze.dev/docs/) · [Changelog](https://unsnooze.dev/changelog/) · [Feedback](https://unsnooze.dev/feedback/)
 
 **Claude Code · Codex CLI · Grok · Qwen · Kimi · OpenCode · Antigravity** — when they hit the 5-hour or weekly usage limit
 ("You've hit your usage limit"), your session just… stops.<br/>
@@ -145,6 +147,21 @@ risks, and vulnerability reporting: **[SECURITY.md](SECURITY.md)**.
 the CLIs that use it (OpenCode, Qwen Code), and credit exhaustion (402) is
 surfaced as a notification — there's no reset to wait for, only a top-up.
 
+### Proxy launchers such as Headroom
+
+`headroom wrap claude` and `headroom wrap codex` resolve and launch the real
+agent executable directly. That bypasses Unsnooze's shell-function launcher,
+so no same-pane monitor is attached. Claude's installed `StopFailure` hook can
+still record stops, as can the transcript/rollout watcher while the daemon,
+`guiWatch`, and that agent are enabled. For full pane monitoring too, configure
+Headroom's provider-scope persistent routing, then start `claude` / `codex`
+normally so Unsnooze remains the outer launcher. With Headroom v0.34, one
+explicit setup is:
+
+```bash
+headroom install apply --scope provider --providers manual --target claude --target codex
+```
+
 ## GUI surfaces (VS Code extension, desktop apps)
 
 Terminal sessions are watched through the shell wrapper + tmux, Zellij, or herdr. Sessions in
@@ -249,7 +266,7 @@ unsnooze usage — account burn & time-to-limit  (daemon: running · warnings at
 
 | What you get | How |
 |---|---|
-| **Honest labels** | Every figure is tagged `(exact)`, `(calibrated from N stops)`, or `(estimated — calibrating…)`. Never a bare %. |
+| **Honest labels** | Every figure is tagged `(exact)`, `(calibrated from N stops)`, or `(estimated — percentage unavailable)`. Never a bare %. |
 | **Account-wide burn** | Sums all active sessions **and** subagents (the limit is per-account, not per-pane). Idle gaps >5 min are excluded so a quiet hour doesn't hide a fast burn. |
 | **Time-to-wall** | ETA as a band (not a false-precision minute), cross-checked against known reset times. Weekly shown info-only — no unstable weekly ETA. |
 | **Pre-wall warnings** | Daemon notifies at `%` bands (`usageWarnAt`, default `80,95`) **and** time tiers (30 / 10 min). Deduped once per window. |
@@ -257,9 +274,9 @@ unsnooze usage — account burn & time-to-limit  (daemon: running · warnings at
 
 **Provenance ladder** (why this isn't another guessed-quota dashboard):
 
-1. **`(exact)`** — Codex always (local `used_percent` + epoch reset). Claude only with the opt-in statusline shim (server-authoritative `rate_limits` from [Claude Code's statusline JSON](https://code.claude.com/docs/en/statusline)).
-2. **`(calibrated from N stops)`** — Claude token burn vs a ceiling learned from **your** limit-stop ledger (the same stops unsnooze already records for resume). Not plan presets, not circular P90-of-history.
-3. **`(estimated)`** — used tokens + burn shown; ceiling unknown until the first observed stop.
+1. **`(exact)`** — Codex when a recent local rollout contains `token_count.rate_limits` (`used_percent` + epoch reset). Claude only with the opt-in statusline shim (server-authoritative `rate_limits` from [Claude Code's statusline JSON](https://code.claude.com/docs/en/statusline)).
+2. **`(calibrated from N stops)`** — Claude 5-hour token burn vs a ceiling learned from **your matching usable calibration samples**: a stop classified as `5h`, with a nonzero local token sample from the same model pool when known, otherwise an unpooled fallback sample. A stop can still be valid for revival without meeting those calibration requirements. Not plan presets, not circular P90-of-history.
+3. **`(estimated — percentage unavailable)`** — used tokens + burn are shown when available, but there is no exact percentage (and a Claude 5-hour row has no matching usable calibration ceiling yet).
 
 **Honest limits:** Claude transcript sums are a **lower bound** — subscription quotas are account-pooled with claude.ai and the Desktop app. Without the statusline shim, Claude tops out at calibrated/estimated. Exact Claude % needs Pro/Max after the first API response of a session (absent after `/clear` and on API auth).
 
@@ -597,7 +614,7 @@ watcher stops (no pane context) always use native.
 
 ## Requirements
 
-- Node ≥ 20 and tmux ≥ 3.2, Zellij, **or** herdr ≥ 0.7.5
+- Node ≥ 20.12 and tmux ≥ 3.2, Zellij, **or** herdr ≥ 0.8.0
 - macOS, Linux, or **Windows via WSL** (see below)
 - zsh or bash (the wrappers are installed into `~/.zshrc` / `~/.bashrc`)
 
@@ -610,15 +627,40 @@ agent CLIs live on Windows anyway:
 ```sh
 # inside your WSL distro (Ubuntu etc.)
 sudo apt install tmux             # or install Zellij: https://zellij.dev/documentation/installation
-# install herdr from https://herdr.dev (requires herdr >= 0.7.5)
+# install herdr from https://herdr.dev (requires herdr >= 0.8.0)
 npm install -g unsnooze && unsnooze setup
 ```
 
 On macOS, install either backend with `brew install tmux` or
 `brew install zellij`; install herdr from [herdr.dev](https://herdr.dev).
-herdr >= 0.7.5 (socket protocol 17); older 0.x releases are untested and refused by available().
+herdr >= 0.8.0, which is the version the backend is verified against; older 0.x
+releases are refused by available(). Homebrew currently ships 0.7.3, so install
+the release binary from herdr.dev or GitHub rather than `brew install herdr`.
 In `auto` mode unsnooze uses the multiplexer you are currently inside; choose one
 explicitly with `unsnooze config set multiplexer tmux`, `zellij`, or `herdr`.
+
+#### herdr specifics
+
+herdr differs from tmux and Zellij in three ways that are visible in use:
+
+- **unsnooze never restarts a stopped herdr session.** herdr restores saved
+  agent panes when a session restarts (`resume_agents_on_restore` is on by
+  default), so restarting one can bring your agent back by itself — and a
+  revival on top of that would resume the same conversation twice. Reviving
+  into a stopped session therefore creates `unsnooze-2` (and so on) rather than
+  reusing the name. If you restart a stopped session yourself and herdr brings
+  the agent back, unsnooze may still open a fresh pane for it; that case is not
+  yet detected.
+- **Multi-line resume messages are carried, not typed.** herdr starts a pane
+  command by typing it into the pane's shell, where a newline would submit half
+  a command and a tab would be a completion request. Any such argument is passed
+  through the workspace environment instead and referenced by the typed line, so
+  a multi-paragraph `resumeMessage` reaches the agent as one argument, byte for
+  byte. (A NUL byte is still refused — an environment value cannot hold one.)
+- **A custom `HERDR_SOCKET_PATH` that does not match the session being
+  addressed disables watching for that pane.** herdr pane ids are per-server,
+  so acting on one from the wrong server could type into an unrelated terminal.
+  The agent still runs; unsnooze says why it is not watching.
 
 Everything works as on Linux, including desktop notifications: inside WSL,
 unsnooze raises **native Windows toasts** through `powershell.exe` (no
@@ -697,7 +739,7 @@ npm test                     # unit tests (node:test)
 ./scripts/e2e-simulate.sh    # full detect → wait → re-open cycle in a
                              # scratch tmux session (no real limits needed)
 bash -n scripts/e2e-zellij.sh # syntax-check the reserved-session Zellij smoke test
-bash scripts/e2e-herdr.sh     # headless Herdr smoke test (scratch --session)
+node scripts/e2e-herdr.mjs    # drives src/multiplexers/herdr.js against a real herdr (not run by CI)
 vhs demo/demo.tape           # regenerate assets/demo.gif (brew install vhs)
 ```
 

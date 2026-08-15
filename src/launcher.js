@@ -8,10 +8,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { getMultiplexer } from './multiplexer.js';
 import { getAgent } from './agents/index.js';
 import { getConfig } from './settings.js';
-import { spawnDetached } from './spawn.js';
+import { spawnDetached, monitorSpawnArgs } from './spawn.js';
 import { makeLogger } from './logger.js';
 import { createLeaseId, processBirth, writeLease, removeLease } from './lease.js';
-import { SessionCreateError } from './multiplexers/session-name.js';
+import { recordOwnedSession } from './mux-sessions.js';
+import { AgentDispatchedError, SessionCreateError, attachHint } from './multiplexers/session-name.js';
 
 const log = makeLogger('launcher');
 
@@ -37,7 +38,7 @@ function runUnwatched(agent, args, reason) {
   return r.status ?? 1;
 }
 
-export function runLauncher(args, agentId = 'claude') {
+export function runLauncher(args, agentId = 'claude', { processBirthFn = processBirth } = {}) {
   const agent = getAgent(agentId);
 
   // Recursion / nested-launch guard: inside an unsnooze-managed session, a
@@ -67,10 +68,29 @@ export function runLauncher(args, agentId = 'claude') {
         file: process.execPath,
         args: [process.argv[1], '_run', agent.id, ...args],
         env: process.env,
+        // Written before the session is used, not after: a launch that dies
+        // halfway still leaves the evidence reap needs to clean up after it.
+        // Without this, reap has no proof of ownership and (correctly) refuses
+        // to delete anything.
+        onSessionCreated: name => recordOwnedSession({ mux: mux.name, name }),
       });
     } catch (err) {
-      // Session creation failed (tmux/zellij binary spawn, unexpected throw).
-      // Never brick the user's `claude`/`codex` — fall back unwatched.
+      // The agent may already be running inside the session: the multiplexer
+      // took the command that starts it and something after that failed. The
+      // unwatched fallback below would then start a SECOND agent — two live
+      // sessions, two sets of edits — from one `unsnooze claude`. Tell the user
+      // how to reach the one that exists instead.
+      if (err instanceof AgentDispatchedError) {
+        process.stderr.write(`unsnooze: ${err.message}\n`);
+        const hint = attachHint(err.mux || mux.name, err.session);
+        if (hint) process.stderr.write(`unsnooze: reattach with: ${hint}\n`);
+        process.stderr.write(`unsnooze: not starting ${agent.id} again — it may already be running.\n`);
+        log(`launchWrapped failed after dispatch: ${err.stack || err}`);
+        return 1;
+      }
+      // Session creation failed before anything could start (binary spawn,
+      // duplicate name, unexpected throw). Never brick the user's
+      // `claude`/`codex` — fall back unwatched.
       const msg = err instanceof SessionCreateError
         ? `${err.message} — running without limit-watch.`
         : `failed to wrap into ${mux.name} (${err.message}) — running without limit-watch.`;
@@ -79,16 +99,35 @@ export function runLauncher(args, agentId = 'claude') {
     }
   }
 
-  const pane = mux.currentPaneId();
+  const rawPane = mux.currentPaneId();
   const paneOwner = resolvePaneOwner(mux.name, process.env);
+  // A backend may know it cannot safely address the pane it is sitting in —
+  // herdr's pane ids are per-server, and an ambient custom socket can point our
+  // commands at a different server's identically-numbered pane. Watching
+  // nothing beats typing into someone else's terminal, so drop to the same
+  // no-pane path a missing pane id already takes: the agent runs normally,
+  // just unwatched, and the user is told why.
+  const addressable = typeof mux.paneAddressable !== 'function' || mux.paneAddressable();
+  if (rawPane && !addressable) {
+    const why = typeof mux.addressabilityReason === 'function'
+      ? mux.addressabilityReason() : `${mux.name} pane ${rawPane} is not safely addressable`;
+    process.stderr.write(`unsnooze: ${why} — running ${agent.id} without limit-watch.\n`);
+    log(`pane ${rawPane} not addressable: ${why}`);
+  }
+  const pane = addressable ? rawPane : null;
   const leaseId = process.env.UNSNOOZE_LEASE_ID || createLeaseId();
   if (pane) {
     // Stamp our own pane (best-effort, tmux only): the identity every later
     // close/inject decision verifies against — pane ids get recycled.
-    if (typeof mux.stampPaneOwner === 'function') {
-      mux.stampPaneOwner(pane, leaseId).catch(() => { /* legacy tmux */ });
+    // Bind to the pane's session first: herdr addresses panes through
+    // `--session`, so an unbound driver cannot write the stamp at all. tmux
+    // ignores the binding.
+    const owner = typeof mux.bind === 'function' ? mux.bind(paneOwner) : mux;
+    if (typeof owner.stampPaneOwner === 'function') {
+      Promise.resolve(owner.stampPaneOwner(pane, leaseId)).catch(() => { /* legacy tmux */ });
     }
-    spawnDetached(['_monitor', mux.name, paneOwner || '', pane, agent.id, leaseId],
+    spawnDetached(
+      monitorSpawnArgs({ muxName: mux.name, paneOwner, pane, agentId: agent.id, leaseId }),
       { UNSNOOZE_CWD: process.cwd() });
     log(`launching ${agent.id} in ${mux.name} ${paneOwner ?? '-'}:${pane}, monitor spawned`);
   } else {
@@ -106,9 +145,15 @@ export function runLauncher(args, agentId = 'claude') {
   });
   const lease = pane && child.pid ? {
     leaseId, mux: mux.name, paneOwner, pane, agent: agent.id,
-    pid: child.pid, pidBirth: processBirth(child.pid),
+    pid: child.pid, pidBirth: processBirthFn(child.pid),
   } : null;
-  if (lease?.pidBirth) writeLease(lease);
+  // Write it even when the birth timestamp is unavailable. processBirth only
+  // reads /proc on linux and `ps` on darwin, so it is null on Windows and on
+  // any ps failure — and gating the write on it meant a perfectly healthy
+  // agent there got no lease at all. The monitor reads presence to know its
+  // agent is alive; ownership checks stay exactly as strict, because
+  // leaseMatches() still refuses to match a lease with a null birth.
+  if (lease) writeLease(lease);
   const cleanup = () => { if (lease) removeLease(lease, leaseId); };
   return new Promise(resolve => {
     child.on('exit', code => { cleanup(); resolve(code ?? 1); });

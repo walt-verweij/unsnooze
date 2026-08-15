@@ -102,12 +102,15 @@ const sessionList = JSON.stringify({
   ],
 });
 
-test('available enforces the herdr 0.7.5 version floor and handles failures', () => {
+test('available enforces the herdr 0.8.0 version floor and handles failures', () => {
   const versions = [
-    ['herdr 0.7.5\n', true],
-    ['herdr 0.7.6\n', true],
+    ['herdr 0.8.0\n', true],
+    ['herdr 0.8.1\n', true],
     ['herdr 1.0.0\n', true],
-    ['herdr 0.7.4\n', false],
+    // 0.7.x is what Homebrew still ships; the backend is only verified against
+    // 0.8.0, so it declines rather than half-working.
+    ['herdr 0.7.9\n', false],
+    ['herdr 0.7.3\n', false],
     ['herdr 0.6.0\n', false],
   ];
   for (const [stdout, expected] of versions) {
@@ -117,7 +120,7 @@ test('available enforces the herdr 0.7.5 version floor and handles failures', ()
     assert.equal(mux.available(), expected, stdout);
   }
   assert.equal(createHerdr({
-    spawner: fakeSpawner(() => ({ status: 1, stdout: 'herdr 0.7.5\n' })), env: {},
+    spawner: fakeSpawner(() => ({ status: 1, stdout: 'herdr 0.8.0\n' })), env: {},
   }).available(), false);
   assert.equal(createHerdr({
     spawner: fakeSpawner(() => { throw new Error('not installed'); }), env: {},
@@ -155,8 +158,12 @@ test('owner-bound calls scrub inherited HERDR variables and pass explicit sessio
   }).bind('OWNER');
 
   assert.equal(await mux.capturePane('w1:p1', 5), 'screen text');
+  // `detection`, not `recent` (an over-tall read makes herdr mouse-scroll an
+  // idle alternate-screen agent through its transcript, moving the user's
+  // view) and not `visible` (which follows the user's scroll position, so a
+  // scrolled-up pane would be judged on stale history).
   assert.deepEqual(spawner.calls[0].args,
-    ['--session', 'OWNER', 'pane', 'read', 'w1:p1', '--source', 'recent', '--lines', '5', '--format', 'text']);
+    ['--session', 'OWNER', 'pane', 'read', 'w1:p1', '--source', 'detection', '--format', 'text']);
   assert.equal(spawner.calls[0].options.env.PATH, '/bin');
   assert.equal(spawner.calls[0].options.env.KEEP, 'yes');
   assert.equal(Object.keys(spawner.calls[0].options.env).some(key => key.startsWith('HERDR')), false);
@@ -300,11 +307,43 @@ test('bind creates independent owner-bound backends', async () => {
   assert.equal(spawner.calls[1].args[1], 'two');
 });
 
-test('herdr does not expose tmux-only tty or ownership methods', () => {
+test('herdr does not expose the tty methods it has no equivalent for', () => {
   const mux = createHerdr({ spawner: fakeSpawner(), env: {} });
-  for (const method of ['clientTtys', 'paneTty', 'globalEnv', 'stampPaneOwner', 'paneOwnerStamp']) {
+  for (const method of ['clientTtys', 'paneTty', 'globalEnv']) {
     assert.equal(typeof mux[method], 'undefined', method);
   }
+});
+
+test('a pane is stamped with the lease that owns it, and the stamp reads back', async () => {
+  const spawner = fakeSpawner((_file, args) => {
+    if (args.includes('get')) {
+      return JSON.stringify({ result: { pane: { pane_id: 'w1:p1', tokens: { unsnooze_owner: 'lease-7' } } } });
+    }
+    return '';
+  });
+  const mux = createHerdr({ spawner, env: {} }).bind('OWNER');
+
+  assert.equal(await mux.stampPaneOwner('w1:p1', 'lease-7'), true);
+  assert.deepEqual(spawner.calls[0].args, ['--session', 'OWNER', 'pane', 'report-metadata', 'w1:p1',
+    '--source', 'unsnooze', '--token', 'unsnooze_owner=lease-7']);
+  assert.equal(await mux.paneOwnerStamp('w1:p1'), 'lease-7');
+});
+
+test('an unstamped pane reports no owner rather than guessing', async () => {
+  const mux = createHerdr({
+    spawner: fakeSpawner(() => JSON.stringify({ result: { pane: { pane_id: 'w1:p1' } } })),
+    env: {},
+  }).bind('OWNER');
+  assert.equal(await mux.paneOwnerStamp('w1:p1'), null);
+});
+
+test('a failed stamp is reported, never thrown into a launch', async () => {
+  const mux = createHerdr({
+    spawner: fakeSpawner(() => { throw new Error('herdr gone'); }),
+    env: {},
+  }).bind('OWNER');
+  assert.equal(await mux.stampPaneOwner('w1:p1', 'lease-7'), false);
+  assert.equal(await mux.paneOwnerStamp('w1:p1'), null);
 });
 
 const noNamedSession = JSON.stringify({
@@ -361,11 +400,12 @@ test('ensureSessionRunning raises SessionCreateError when the server never becom
   );
 });
 
-test('newWindow puts whitelisted launch env on workspace and runs bare argv', async () => {
+test('newWindow puts whitelisted launch env on workspace and types ONE quoted command line', async () => {
   const spawner = fakeSpawner((_file, args, options) => {
     if (args.join(' ') === 'session list --json') return runningNamedSession;
     if (args.includes('workspace') && args.includes('create')) return workspaceCreated;
     if (args.includes('pane') && args.includes('run')) return '';
+    if (args.includes('pane') && args.includes('send-keys')) return '';
     if (options.detach) return { pid: 1234, unref() {} };
     throw new Error(`unexpected call: ${args.join(' ')}`);
   });
@@ -376,12 +416,14 @@ test('newWindow puts whitelisted launch env on workspace and runs bare argv', as
       UNSNOOZE_MUX: 'herdr',
       UNSNOOZE_PANE_OWNER: 'revival',
       UNSNOOZE_MESSAGE: 'hello world "quoted"',
+      CLAUDE_CONFIG_DIR: '/tmp/claude-config',
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: '/tmp/claude-secure-storage',
       LEASE: 'xyz', EMPTY: '', OMIT: undefined,
     },
   };
 
   assert.deepEqual(await mux.newWindow('revival', '/tmp/project', launchSpec), {
-    pane: 'w1:p1', paneOwner: 'revival',
+    pane: 'w1:p1', paneOwner: 'revival', session: 'revival',
   });
   const workspace = spawner.calls.find(call => call.args.includes('workspace'));
   assert.deepEqual(workspace.args, [
@@ -389,13 +431,21 @@ test('newWindow puts whitelisted launch env on workspace and runs bare argv', as
     '--env', 'UNSNOOZE_MUX=herdr',
     '--env', 'UNSNOOZE_PANE_OWNER=revival',
     '--env', 'UNSNOOZE_MESSAGE=hello world "quoted"',
+    '--env', 'CLAUDE_CONFIG_DIR=/tmp/claude-config',
+    '--env', 'CLAUDE_SECURESTORAGE_CONFIG_DIR=/tmp/claude-secure-storage',
   ]);
+  // `pane run` joins its operands with spaces and types the result into the
+  // pane's shell, so everything after the pane id must be a single argument we
+  // quoted ourselves.
   const run = spawner.calls.find(call => call.args.includes('run'));
   assert.deepEqual(run.args, [
     '--session', 'revival', 'pane', 'run', 'w1:p1',
-    '/usr/bin/node', 'agent.js', '--resume', 'abc',
+    "'/usr/bin/node' 'agent.js' '--resume' 'abc'",
   ]);
-  assert.equal(run.args.includes('--'), false);
+  // ...and herdr presses Enter itself. A second one lands in the stdin of the
+  // program that just started.
+  assert.equal(spawner.calls.filter(call => call.args.includes('send-keys')).length, 0,
+    'no explicit submit: pane run carries keys:["Enter"] upstream');
 });
 
 test('newWindow throws when workspace create has no root pane id', async () => {
@@ -414,7 +464,8 @@ test('newWindow throws when workspace create has no root pane id', async () => {
   );
 });
 
-function syncLaunchSpawner({ sessions, attachResult = { status: 0 }, onCall = () => {} }) {
+function syncLaunchSpawner({ sessions, attachResult = { status: 0 },
+  runResult = { status: 0, stdout: '' }, onCall = () => {} }) {
   return fakeSpawner((_file, args, options) => {
     onCall(args, options);
     if (args.join(' ') === 'session list --json') {
@@ -425,7 +476,7 @@ function syncLaunchSpawner({ sessions, attachResult = { status: 0 }, onCall = ()
     if (args.includes('workspace') && args.includes('create')) {
       return { status: 0, stdout: workspaceCreated };
     }
-    if (args.includes('pane') && args.includes('run')) return { status: 0, stdout: '' };
+    if (args.includes('pane') && (args.includes('run') || args.includes('send-keys'))) return runResult;
     if (args[0] === 'session' && args[1] === 'attach') return attachResult;
     throw new Error(`unexpected call: ${args.join(' ')}`);
   });
@@ -461,8 +512,10 @@ test('launchWrapped sidesteps a taken session name and attaches synchronously', 
   ]);
   const run = spawner.calls.find(call => call.args.includes('run'));
   assert.deepEqual(run.args, [
-    '--session', 'unsnooze-2', 'pane', 'run', 'w1:p1', 'node', 'agent.js',
+    '--session', 'unsnooze-2', 'pane', 'run', 'w1:p1', "'node' 'agent.js'",
   ]);
+  assert.equal(spawner.calls.filter(call => call.args.includes('send-keys')).length, 0,
+    'pane run submits on its own');
   const attach = spawner.calls.find(call => call.args[0] === 'session' && call.args[1] === 'attach');
   assert.deepEqual(attach.args, ['session', 'attach', 'unsnooze-2']);
   assert.equal(attach.options.sync, true);
@@ -470,7 +523,7 @@ test('launchWrapped sidesteps a taken session name and attaches synchronously', 
   assert.equal(spawner.calls.some(call => call.options.detach), true);
 });
 
-test('launchWrapped throws SessionCreateError when attach reports a spawn error', () => {
+test('launchWrapped reports a post-dispatch attach failure as AgentDispatchedError', () => {
   let listCalls = 0;
   const cause = new Error('herdr unavailable');
   const spawner = syncLaunchSpawner({
@@ -485,9 +538,12 @@ test('launchWrapped throws SessionCreateError when attach reports a spawn error'
     attachResult: { error: cause },
   });
   const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'revival' } });
+  // The agent is already running in the session by the time attach fails, so
+  // this must NOT be the error class that makes the launcher run it again.
   assert.throws(
     () => mux.launchWrapped({ file: 'node', args: [], env: {} }),
-    err => err.name === 'SessionCreateError' && err.cause === cause && /revival/.test(err.message),
+    err => err.name === 'AgentDispatchedError' && err.cause === cause
+      && err.session === 'revival-2' && /attaching/.test(err.message),
   );
 });
 
@@ -519,7 +575,7 @@ test('launchWrapped raises SessionCreateError when headless server startup times
   );
 });
 
-test('launchWrapped does not encode non-UNSNOOZE env in pane argv', () => {
+test('launchWrapped keeps Claude recovery roots, but does not encode other env in pane argv', () => {
   let listCalls = 0;
   const spawner = syncLaunchSpawner({
     sessions: () => {
@@ -532,12 +588,253 @@ test('launchWrapped does not encode non-UNSNOOZE env in pane argv', () => {
     },
   });
   const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'revival' } });
-  mux.launchWrapped({ file: 'node', args: [], env: { PATH: '/bin', UNSNOOZE_SESSION_NAME: 'revival' } });
+  mux.launchWrapped({ file: 'node', args: [], env: {
+    PATH: '/bin', UNSNOOZE_SESSION_NAME: 'revival',
+    CLAUDE_CONFIG_DIR: '/tmp/config', CLAUDE_SECURESTORAGE_CONFIG_DIR: '/tmp/secure',
+  } });
   const workspace = spawner.calls.find(call => call.args.includes('workspace'));
-  assert.deepEqual(workspace.args.slice(-2), ['--env', 'UNSNOOZE_SESSION_NAME=revival']);
+  assert.deepEqual(workspace.args.slice(-6), [
+    '--env', 'UNSNOOZE_SESSION_NAME=revival',
+    '--env', 'CLAUDE_CONFIG_DIR=/tmp/config',
+    '--env', 'CLAUDE_SECURESTORAGE_CONFIG_DIR=/tmp/secure',
+  ]);
   const run = spawner.calls.find(call => call.args.includes('run'));
-  assert.deepEqual(run.args.slice(-1), ['node']);
+  assert.deepEqual(run.args.slice(-1), ["'node'"]);
   assert.equal(run.args.includes('/usr/bin/env'), false);
-  assert.equal(run.args.includes('PATH=/bin'), false);
-  assert.equal(run.args.includes('UNSNOOZE_SESSION_NAME=revival'), false);
+  assert.equal(run.args.some(arg => arg.includes('PATH=/bin')), false);
+  assert.equal(run.args.some(arg => arg.includes('UNSNOOZE_SESSION_NAME=revival')), false);
+});
+
+test('newWindow quotes every argument, whatever the resume message contains', async () => {
+  const spawner = fakeSpawner((_file, args, options) => {
+    if (args.join(' ') === 'session list --json') return runningNamedSession;
+    if (args.includes('workspace')) return workspaceCreated;
+    if (options.detach) return { pid: 1234, unref() {} };
+    return '';
+  });
+  const mux = createHerdr({ spawner, env: {} });
+  await mux.newWindow('revival', '/tmp/my project', {
+    file: '/opt/my tools/node',
+    args: ['_run', 'codex', 'resume', '01J', 'Continue where you left off; $(id) & `id` | tee /tmp/x', ''],
+    env: {},
+  });
+  const run = spawner.calls.find(call => call.args.includes('run'));
+  assert.equal(run.args.length, 6, 'everything after the pane id is ONE argument');
+  assert.equal(run.args[5],
+    "'/opt/my tools/node' '_run' 'codex' 'resume' '01J' "
+    + "'Continue where you left off; $(id) & `id` | tee /tmp/x' ''");
+});
+
+test('newWindow carries a multi-line message as environment instead of typing it', async () => {
+  const spawner = fakeSpawner((_file, args, options) => {
+    if (args.join(' ') === 'session list --json') return runningNamedSession;
+    if (args.includes('workspace')) return workspaceCreated;
+    if (options.detach) return { pid: 1234, unref() {} };
+    return '';
+  });
+  const mux = createHerdr({ spawner, env: {} });
+  const message = 'line one\nline two\tindented';
+  await mux.newWindow('revival', '/tmp', {
+    file: 'node', args: ['_run', 'codex', 'resume', '01J', message], env: {},
+  });
+
+  // The value never appears in the typed line — a newline there would submit
+  // half a command, and a tab would be a completion request.
+  const run = spawner.calls.find(call => call.args.includes('run'));
+  assert.equal(run.args[5], `'node' '_run' 'codex' 'resume' '01J' "$UNSNOOZE_ARGV_5"`);
+  assert.equal(run.args.some(arg => arg.includes('\n')), false);
+
+  // It rides on the workspace instead, where herdr passes it as real argv.
+  const workspace = spawner.calls.find(call => call.args.includes('workspace'));
+  const index = workspace.args.indexOf('--env');
+  assert.ok(workspace.args.includes(`UNSNOOZE_ARGV_5=${message}`),
+    `the message travels in the environment: ${JSON.stringify(workspace.args.slice(index))}`);
+});
+
+test('a null byte still cannot be delivered at all', async () => {
+  const spawner = fakeSpawner((_file, args, options) => {
+    if (args.join(' ') === 'session list --json') return runningNamedSession;
+    if (args.includes('workspace')) return workspaceCreated;
+    if (options.detach) return { pid: 1234, unref() {} };
+    return '';
+  });
+  const mux = createHerdr({ spawner, env: {} });
+  await assert.rejects(
+    () => mux.newWindow('revival', '/tmp', { file: 'node', args: ['-e', 'a\u0000b'], env: {} }),
+    err => err.name === 'UnquotableArgError' && /null byte/.test(err.message),
+  );
+  assert.equal(spawner.calls.some(call => call.args.includes('run')), false,
+    'nothing was dispatched into the pane');
+});
+
+test('captureScrollback is the only path that asks herdr for history', async () => {
+  const spawner = fakeSpawner(() => 'history');
+  const mux = createHerdr({ spawner, env: {} }).bind('OWNER');
+  assert.equal(await mux.captureScrollback('w1:p1', 200), 'history');
+  assert.deepEqual(spawner.calls[0].args, ['--session', 'OWNER', 'pane', 'read', 'w1:p1',
+    '--source', 'recent', '--lines', '200', '--format', 'text']);
+});
+
+test('a monitor decision never asks for a line count herdr would answer by scrolling', async () => {
+  const spawner = fakeSpawner(() => 'text');
+  const mux = createHerdr({ spawner, env: {} }).bind('OWNER');
+  await mux.capturePane('w1:p1', 200);
+  assert.equal(spawner.calls[0].args.includes('--lines'), false,
+    'detection is viewport-bounded; passing --lines would imply a tall read');
+  assert.equal(spawner.calls[0].args.includes('recent'), false);
+});
+
+test('the env scrub removes routing variables and keeps the user settings', async () => {
+  const spawner = fakeSpawner(() => 'text');
+  const env = {
+    PATH: '/bin', KEEP: 'yes',
+    // routing: these decide which server and pane a command reaches
+    HERDR_ENV: '1', HERDR_PANE_ID: 'w9:p9', HERDR_SESSION: 'wrong',
+    HERDR_SOCKET_PATH: '/tmp/other.sock', HERDR_CLIENT_SOCKET_PATH: '/tmp/other-client.sock',
+    HERDR_TAB_ID: 'w9:t9', HERDR_WORKSPACE_ID: 'w9',
+    // settings: the user chose these on purpose and a prefix scrub ate them
+    HERDR_CONFIG_PATH: '/home/me/herdr.toml', HERDR_LOG: 'debug',
+    HERDR_DISABLE_SOUND: '1', HERDR_PROCESS_DETECTION: 'off', HERDR_BIN_PATH: '/opt/herdr',
+  };
+  await createHerdr({ spawner, env }).bind('OWNER').capturePane('w1:p1');
+  const passed = spawner.calls[0].options.env;
+  assert.deepEqual(passed, {
+    PATH: '/bin', KEEP: 'yes',
+    HERDR_CONFIG_PATH: '/home/me/herdr.toml', HERDR_LOG: 'debug',
+    HERDR_DISABLE_SOUND: '1', HERDR_PROCESS_DETECTION: 'off', HERDR_BIN_PATH: '/opt/herdr',
+  });
+});
+
+test('paneAddressable compares the ambient socket against the session it would address', () => {
+  const sessions = JSON.stringify({ sessions: [
+    { name: 'default', running: true, socket_path: '/home/me/.config/herdr/herdr.sock' },
+    { name: 'work', running: true, socket_path: '/tmp/work/herdr.sock' },
+  ] });
+  const listing = () => ({ status: 0, stdout: sessions });
+
+  // No custom socket: default resolution, nothing to disagree with.
+  assert.equal(createHerdr({ spawner: fakeSpawner(listing), env: {} }).paneAddressable(), true);
+
+  // Custom socket that IS the session we address: same server, safe.
+  assert.equal(createHerdr({ spawner: fakeSpawner(listing), env: {
+    HERDR_SOCKET_PATH: '/tmp/work/herdr.sock', HERDR_PANE_ID: 'w1:p1',
+  } }).bind('work').paneAddressable(), true);
+
+  // Custom socket belonging to a DIFFERENT server than the session we address:
+  // pane ids are per-server, so this is the wrong-terminal case.
+  assert.equal(createHerdr({ spawner: fakeSpawner(listing), env: {
+    HERDR_SOCKET_PATH: '/tmp/work/herdr.sock', HERDR_PANE_ID: 'w1:p1',
+  } }).bind('default').paneAddressable(), false);
+
+  // Session not in the listing, or herdr unreachable: fail closed.
+  assert.equal(createHerdr({ spawner: fakeSpawner(listing), env: {
+    HERDR_SOCKET_PATH: '/tmp/work/herdr.sock',
+  } }).bind('ghost').paneAddressable(), false);
+  assert.equal(createHerdr({ spawner: fakeSpawner(() => { throw new Error('down'); }), env: {
+    HERDR_SOCKET_PATH: '/tmp/work/herdr.sock',
+  } }).bind('work').paneAddressable(), false);
+});
+
+test('the refusal explains itself in terms the user can act on', () => {
+  const mux = createHerdr({
+    spawner: fakeSpawner(() => ({ status: 0, stdout: JSON.stringify({ sessions: [] }) })),
+    env: { HERDR_SOCKET_PATH: '/tmp/work/herdr.sock' },
+  }).bind('work');
+  assert.match(mux.addressabilityReason(), /HERDR_SOCKET_PATH=\/tmp\/work\/herdr\.sock/);
+  assert.match(mux.addressabilityReason(), /work/);
+});
+
+// herdr keeps stopped sessions listed and will restart one by name, so a
+// stopped session is a TAKEN name, not a free one.
+const stoppedUnsnooze = JSON.stringify({ sessions: [
+  { default: true, name: 'default', running: true },
+  { default: false, name: 'unsnooze', running: false },
+] });
+
+test('a stopped session is a taken name, not a free one', () => {
+  const calls = [];
+  const spawner = fakeSpawner((_file, args, options) => {
+    calls.push(args.join(' '));
+    if (args.join(' ') === 'session list --json') return { status: 0, stdout: stoppedUnsnooze };
+    if (options.detach) return { pid: 1, unref() {} };
+    if (args.includes('workspace')) return { status: 0, stdout: workspaceCreated };
+    return { status: 0, stdout: '' };
+  });
+  const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'unsnooze' } });
+  try { mux.launchWrapped({ file: 'node', args: [], env: {} }); } catch { /* attach is faked away */ }
+
+  assert.equal(calls.some(c => c === '--session unsnooze server'), false,
+    'the user\'s stopped session must never be restarted out from under them');
+  assert.ok(calls.some(c => c.includes('--session unsnooze-2')),
+    'a free name is used instead');
+});
+
+test('newWindow revives into a fresh session rather than restarting a stopped one', async () => {
+  let started = false;   // the server the driver starts must then show up
+  const spawner = fakeSpawner((_file, args, options) => {
+    if (args.join(' ') === 'session list --json') {
+      return JSON.stringify({ sessions: [
+        { default: true, name: 'default', running: true },
+        { default: false, name: 'unsnooze', running: false },
+        ...(started ? [{ default: false, name: 'unsnooze-2', running: true }] : []),
+      ] });
+    }
+    if (options.detach) { started = true; return { pid: 1, unref() {} }; }
+    if (args.includes('workspace')) return workspaceCreated;
+    return '';
+  });
+  const mux = createHerdr({ spawner, env: {} });
+  const address = await mux.newWindow('unsnooze', '/tmp', { file: 'node', args: [], env: {} });
+  assert.equal(address.session, 'unsnooze-2', 'the caller is told which session it really got');
+  assert.equal(address.paneOwner, 'unsnooze-2');
+  assert.equal(spawner.calls.some(call => call.args.join(' ') === '--session unsnooze server'), false);
+});
+
+test('ensureSessionRunning refuses to restart a stopped session, and says why', async () => {
+  const spawner = fakeSpawner(() => stoppedUnsnooze);
+  const mux = createHerdr({ spawner, env: {} });
+  await assert.rejects(
+    () => mux.ensureSessionRunning('unsnooze'),
+    err => err.name === 'SessionCreateError' && /stopped/.test(err.message) && /resume them twice/.test(err.message),
+  );
+});
+
+test('a failed pane run is treated as dispatched — keystrokes cannot be unsent', () => {
+  let listCalls = 0;
+  const spawner = syncLaunchSpawner({
+    sessions: () => {
+      listCalls += 1;
+      return listCalls === 1 ? runningNamedSession : JSON.stringify({ sessions: [
+        { default: true, name: 'default', running: true },
+        { default: false, name: 'revival', running: true },
+        { default: false, name: 'revival-2', running: true },
+      ] });
+    },
+    runResult: { status: 1, stderr: 'pane run failed' },
+  });
+  const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'revival' } });
+  assert.throws(
+    () => mux.launchWrapped({ file: 'node', args: [], env: {} }),
+    err => err.name === 'AgentDispatchedError' && err.session === 'revival-2',
+  );
+});
+
+test('a failure BEFORE dispatch stays a SessionCreateError, so the agent can still run unwatched', () => {
+  const spawner = syncLaunchSpawner({ sessions: noNamedSession });
+  const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'never' } });
+  assert.throws(
+    () => mux.launchWrapped({ file: 'node', args: [], env: {} }),
+    err => err.name === 'SessionCreateError',
+  );
+});
+
+test('an undeliverable argument fails before dispatch, not after', () => {
+  const spawner = syncLaunchSpawner({ sessions: () => runningNamedSession });
+  const mux = createHerdr({ spawner, env: { UNSNOOZE_SESSION_NAME: 'revival' } });
+  assert.throws(
+    () => mux.launchWrapped({ file: 'node', args: ['-e', 'a\u0000b'], env: {} }),
+    err => err.name === 'SessionCreateError',
+  );
+  assert.equal(spawner.calls.some(call => call.args.includes('run')), false,
+    'nothing was typed into a pane');
 });

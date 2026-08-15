@@ -16,7 +16,7 @@ const test = process.platform === 'win32'
   ? (name, fn) => baseTest(name, { skip: 'unix-only surface (sh/PATH/tmux)' }, fn)
   : baseTest;
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, copyFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, copyFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -27,8 +27,14 @@ const DIR = mkdtempSync(join(tmpdir(), 'unsnooze-failsafe-'));
 mkdirSync(join(DIR, 'bin'));
 const BROKEN_BIN = join(DIR, 'bin', 'unsnooze.js');
 copyFileSync(REAL_BIN, BROKEN_BIN);   // bin exists, ../src/ does not
+// npm writes package.json before it unpacks the rest, so a half-installed
+// package always still has one — and the bin is ESM, which Node only knows
+// from `"type": "module"`. Omitting it made this fixture depend on Node's
+// module-syntax detection instead, which is a 20.19+ feature and made these
+// tests, alone in the suite, fail on every earlier Node 20.
+writeFileSync(join(DIR, 'package.json'), JSON.stringify({ name: 'unsnooze', type: 'module' }));
 
-after(() => rmSync(DIR, { recursive: true, force: true }));
+after(() => rmSync(DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
 
 function run(args, env = {}) {
   return spawnSync(process.execPath, [BROKEN_BIN, ...args], {
@@ -83,6 +89,26 @@ test('_hook-stopfailure with missing src/ exits 0 silently', () => {
   assert.equal(r.stderr, '', 'hook must not spray errors into the agent turn');
 });
 
+test('healthy StopFailure hook ignores a subagent payload', () => {
+  const stateDir = join(DIR, 'subagent-hook-state');
+  const r = spawnSync(process.execPath, [REAL_BIN, '_hook-stopfailure'], {
+    encoding: 'utf-8',
+    input: JSON.stringify({
+      hook_event_name: 'StopFailure', error: 'rate_limit',
+      session_id: 'parent-session', agent_id: 'agent-child',
+      cwd: '/tmp/subagent-project',
+    }),
+    env: {
+      ...process.env,
+      UNSNOOZE_STATE_DIR: stateDir,
+      UNSNOOZE_NOTIFICATIONS: 'off',
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(existsSync(join(stateDir, 'state.json')), false,
+    'a subagent cannot create an independently resumable stop');
+});
+
 test('_monitor and _resumer with missing src/ exit 0 quietly', () => {
   for (const args of [['_monitor', 'tmux', '', '%1', 'claude', 'lease'], ['_resumer']]) {
     const r = run(args);
@@ -100,7 +126,15 @@ test('daemon with missing src/ exits 0 quietly (launchd KeepAlive crash-loop gua
 test('a healthy install is unaffected: help still routes normally', () => {
   const r = spawnSync(process.execPath, [REAL_BIN, 'help'], {
     encoding: 'utf-8',
-    env: { ...process.env, UNSNOOZE_STATE_DIR: join(DIR, 'state'), UNSNOOZE_ACTIVE: '1' },
+    // This test covers routing, not the detached registry checker. Leaving the
+    // checker enabled lets it race the suite's temp-dir cleanup after `help`
+    // exits, producing a flaky ENOTEMPTY in the after hook.
+    env: {
+      ...process.env,
+      UNSNOOZE_STATE_DIR: join(DIR, 'state'),
+      UNSNOOZE_ACTIVE: '1',
+      UNSNOOZE_UPDATE_CHECK: 'off',
+    },
   });
   assert.equal(r.status, 0);
   assert.match(r.stdout, /Usage:/);
